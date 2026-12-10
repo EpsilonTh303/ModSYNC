@@ -1,0 +1,15 @@
+{
+  "host": "0.0.0.0",
+  "port": 8085,
+  "server_name": "Bizim Minecraft Sunucusu",
+  "mc_version": "1.20.1",
+  "loader": "Forge / Fabric",
+  "mods_dir": "./mods",
+  "client_only_dir": "./client_mods",
+  "api_key": "",
+  "exclude_patterns": [
+    "*-server.jar",
+    "spark-*-bukkit.jar",
+    "Chunky-*.jar"
+  ]
+}

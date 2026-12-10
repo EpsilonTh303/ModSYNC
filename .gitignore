@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+server/mods/
+server/client_mods/
+.DS_Store
+Thumbs.db

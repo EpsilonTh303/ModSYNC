@@ -1,0 +1,7 @@
+{
+  "server_url": "http://127.0.0.1:8085",
+  "api_key": "",
+  "mods_dir": "",
+  "remove_extra": true,
+  "backup_removed": true
+}
