@@ -2,6 +2,27 @@
 
 Minecraft sunucunuza yeni mod eklediğinizde veya güncellediğinizde arkadaşlarınızın tek tek dosya indirip `.minecraft\mods` klasörüne atma derdini bitiren, **sıfır harici bağımlılıklı** istemci-sunucu mod eşitleme aracı.
 
+---
+
+## Tek Tıkla / Tek Komutla Kurulum
+
+### Windows (Oyuncu veya Sunucu)
+- **Zaten klasörü indirdiyseniz:** Kök dizindeki **`KURULUM.bat`** dosyasına çift tıklayın.
+  - `[1]` **Oyuncu Kurulumu:** Sunucu IP'sini kaydeder, masaüstüne `Minecraft ModSync` kısayolu oluşturur ve uygulamayı hemen açar.
+  - `[2]` **Sunucu Kurulumu:** `server_config.json` oluşturur, Windows Güvenlik Duvarı'nda portu açar, masaüstüne kısayol ekler ve sunucuyu başlatır.
+  - `[3]` **ModSync.exe Üret:** Arkadaşlarınıza Discord'dan atabileceğiniz tek dosya `ModSync.exe` oluşturur.
+- **Hiç dosya indirmeden tek komutla (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/EpsilonTh303/ModSYNC/main/install.ps1 | iex
+  ```
+
+### Linux VDS (Minecraft Sunucusu — 7/24 Arka Plan Servisi)
+```bash
+curl -sSL https://raw.githubusercontent.com/EpsilonTh303/ModSYNC/main/kurulum_sunucu.sh | bash
+```
+
+---
+
 ## Neler Yapar?
 
 - **Sunucu Tarafı (`server/`)**:
