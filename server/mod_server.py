@@ -10,10 +10,12 @@ JSON manifest üretir ve oyunculara HTTP üzerinden güvenli şekilde dağıtır
 from __future__ import annotations
 
 import fnmatch
+import gzip
 import hashlib
 import html
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -205,9 +207,15 @@ class ModSyncRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _send_json(self, payload: dict, status: HTTPStatus = HTTPStatus.OK) -> None:
-        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        accept_enc = self.headers.get("Accept-Encoding", "")
+        use_gzip = "gzip" in accept_enc.lower() and len(data) > 512
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -281,6 +289,10 @@ class ModSyncRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
             file_size = mod_path.stat().st_size
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/java-archive")
@@ -292,7 +304,7 @@ class ModSyncRequestHandler(BaseHTTPRequestHandler):
 
             with mod_path.open("rb") as f:
                 while True:
-                    chunk = f.read(256 * 1024)
+                    chunk = f.read(512 * 1024)
                     if not chunk:
                         break
                     self.wfile.write(chunk)

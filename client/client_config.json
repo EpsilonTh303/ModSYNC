@@ -1,7 +1,8 @@
 {
-  "server_url": "http://127.0.0.1:8085",
+  "server_url": "http://mcgraw-jc.tun.ply.gg",
   "api_key": "",
   "mods_dir": "",
   "remove_extra": true,
-  "backup_removed": true
+  "backup_removed": true,
+  "auto_sync": true
 }

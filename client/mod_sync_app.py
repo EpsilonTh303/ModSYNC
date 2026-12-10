@@ -9,6 +9,9 @@ modları indirir, kaldırılan modları güvenle yedekleyerek temizler.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+import gzip
 import hashlib
 import json
 import os
@@ -20,7 +23,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 import tkinter as tk
@@ -29,10 +31,11 @@ from tkinter import filedialog, messagebox
 # ============================================================================
 # YÖNETİCİ HIZLI AYARI (.exe almadan önce burayı kendi sunucu IP'niz yapın!)
 # ============================================================================
-DEFAULT_SERVER_URL = "http://127.0.0.1:8085"
+DEFAULT_SERVER_URL = "http://mcgraw-jc.tun.ply.gg"
 DEFAULT_API_KEY = ""
 APP_TITLE = "Minecraft ModSync"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
+PARALLEL_DOWNLOADS = 6
 
 
 def get_default_mods_dir() -> Path:
@@ -82,6 +85,7 @@ def load_client_config() -> dict:
         "mods_dir": str(get_default_mods_dir()),
         "remove_extra": True,
         "backup_removed": True,
+        "auto_sync": True,
     }
     cfg_path = get_user_config_path()
     if cfg_path.exists():
@@ -98,6 +102,8 @@ def load_client_config() -> dict:
                 cfg["remove_extra"] = bool(saved["remove_extra"])
             if "backup_removed" in saved:
                 cfg["backup_removed"] = bool(saved["backup_removed"])
+            if "auto_sync" in saved:
+                cfg["auto_sync"] = bool(saved["auto_sync"])
         except Exception:
             pass
     return cfg
@@ -162,8 +168,12 @@ class SyncEngine:
     """Sunucuyla iletişim ve dosya eşitleme motoru."""
 
     @staticmethod
-    def _build_request(url: str, api_key: str = "") -> urllib.request.Request:
+    def _build_request(
+        url: str, api_key: str = "", accept_gzip: bool = False
+    ) -> urllib.request.Request:
         headers = {"User-Agent": f"MinecraftModSync/{APP_VERSION}"}
+        if accept_gzip:
+            headers["Accept-Encoding"] = "gzip"
         if api_key:
             headers["X-API-Key"] = api_key
         return urllib.request.Request(url, headers=headers)
@@ -173,11 +183,13 @@ class SyncEngine:
         cls, server_url: str, api_key: str = "", timeout: int = 15
     ) -> dict:
         base = normalize_server_url(server_url)
-        req = cls._build_request(f"{base}/api/manifest", api_key)
+        req = cls._build_request(f"{base}/api/manifest", api_key, accept_gzip=True)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw)
+                raw_bytes = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                    raw_bytes = gzip.decompress(raw_bytes)
+                return json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise RuntimeError(
@@ -213,6 +225,7 @@ class SyncEngine:
 
         remote_mods = manifest.get("mods", [])
         remote_names = set()
+        need_hash: List[tuple] = []
 
         for mod in remote_mods:
             filename = mod["filename"]
@@ -227,13 +240,25 @@ class SyncEngine:
                     if local_size != int(mod.get("size", -1)):
                         plan.to_update.append(mod)
                     else:
-                        local_hash = sha256_file(local_path)
-                        if local_hash.lower() == mod["sha256"].lower():
-                            plan.up_to_date.append(filename)
-                        else:
-                            plan.to_update.append(mod)
+                        need_hash.append((mod, local_path))
                 except OSError:
                     plan.to_update.append(mod)
+
+        # Paralel SHA-256 doğrulama (yüzlerce modda saniyeler kazandırır)
+        if need_hash:
+            def _check_one(item):
+                mod_item, path_item = item
+                try:
+                    return mod_item, sha256_file(path_item).lower() == mod_item["sha256"].lower()
+                except OSError:
+                    return mod_item, False
+
+            with ThreadPoolExecutor(max_workers=min(8, len(need_hash))) as pool:
+                for mod_item, matches in pool.map(_check_one, need_hash):
+                    if matches:
+                        plan.up_to_date.append(mod_item["filename"])
+                    else:
+                        plan.to_update.append(mod_item)
 
         if remove_extra:
             for local_name in sorted(local_files.keys(), key=str.lower):
@@ -265,58 +290,70 @@ class SyncEngine:
         mods_dir.mkdir(parents=True, exist_ok=True)
 
         downloads = plan.to_download + plan.to_update
+        update_names = {m["filename"] for m in plan.to_update}
         total_bytes = max(plan.total_download_bytes, 1)
-        downloaded_bytes = 0
-        done_downloads = 0
+        total_files = len(downloads)
+
+        progress_lock = threading.Lock()
+        state = {
+            "downloaded_bytes": 0,
+            "done_downloads": 0,
+            "last_ui_ts": 0.0,
+            "t_start": time.monotonic(),
+        }
         done_removed = 0
 
-        # 1) Yeni ve güncellenecek modları indir
-        for idx, mod in enumerate(downloads, start=1):
+        def _download_one(mod: dict) -> str:
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("İşlem kullanıcı tarafından iptal edildi.")
 
             filename = mod["filename"]
             expected_hash = mod["sha256"].lower()
             mod_url = mod["url"]
-            full_url = mod_url if mod_url.startswith(("http://", "https://")) else f"{base}{mod_url}"
+            full_url = (
+                mod_url
+                if mod_url.startswith(("http://", "https://"))
+                else f"{base}{mod_url}"
+            )
 
             dest_path = mods_dir / filename
             tmp_path = mods_dir / f".{filename}.sync.tmp"
 
             if on_log:
-                tag = "Güncelleniyor" if mod in plan.to_update else "İndiriliyor"
+                tag = "Güncelleniyor" if filename in update_names else "İndiriliyor"
                 on_log(
-                    f"{tag} ({idx}/{len(downloads)}): {filename} ({format_bytes(int(mod.get('size', 0)))})",
+                    f"{tag}: {filename} ({format_bytes(int(mod.get('size', 0)))})",
                     "info",
                 )
 
             req = cls._build_request(full_url, api_key)
             hasher = hashlib.sha256()
-            t_start = time.monotonic()
-            file_bytes = 0
 
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp, tmp_path.open("wb") as out:
                     while True:
                         if cancel_event and cancel_event.is_set():
                             raise RuntimeError("İşlem kullanıcı tarafından iptal edildi.")
-                        chunk = resp.read(128 * 1024)
+                        chunk = resp.read(256 * 1024)
                         if not chunk:
                             break
                         out.write(chunk)
                         hasher.update(chunk)
-                        chunk_len = len(chunk)
-                        file_bytes += chunk_len
-                        downloaded_bytes += chunk_len
 
-                        elapsed = max(time.monotonic() - t_start, 0.05)
-                        speed = file_bytes / elapsed
-                        ratio = min(downloaded_bytes / total_bytes, 1.0)
-                        if on_progress:
-                            on_progress(
-                                ratio,
-                                f"İndiriliyor ({idx}/{len(downloads)}): {filename} • {format_bytes(int(speed))}/sn",
-                            )
+                        with progress_lock:
+                            state["downloaded_bytes"] += len(chunk)
+                            now = time.monotonic()
+                            if on_progress and (now - state["last_ui_ts"] >= 0.08):
+                                state["last_ui_ts"] = now
+                                elapsed = max(now - state["t_start"], 0.05)
+                                speed = state["downloaded_bytes"] / elapsed
+                                ratio = min(state["downloaded_bytes"] / total_bytes, 1.0)
+                                on_progress(
+                                    ratio,
+                                    f"Paralel indiriliyor ({state['done_downloads']}/{total_files}) • "
+                                    f"{format_bytes(state['downloaded_bytes'])} / {format_bytes(total_bytes)} • "
+                                    f"{format_bytes(int(speed))}/sn",
+                                )
 
                 actual_hash = hasher.hexdigest().lower()
                 if actual_hash != expected_hash:
@@ -326,12 +363,37 @@ class SyncEngine:
                     )
 
                 os.replace(tmp_path, dest_path)
-                done_downloads += 1
+                with progress_lock:
+                    state["done_downloads"] += 1
+                    done_count = state["done_downloads"]
+                    elapsed = max(time.monotonic() - state["t_start"], 0.05)
+                    speed = state["downloaded_bytes"] / elapsed
+                    ratio = min(state["downloaded_bytes"] / total_bytes, 1.0)
+                if on_progress:
+                    on_progress(
+                        ratio,
+                        f"Paralel indiriliyor ({done_count}/{total_files}) • "
+                        f"{format_bytes(state['downloaded_bytes'])} / {format_bytes(total_bytes)} • "
+                        f"{format_bytes(int(speed))}/sn",
+                    )
                 if on_log:
-                    on_log(f"Tamamlandı: {filename}", "ok")
+                    on_log(f"Tamamlandı ({done_count}/{total_files}): {filename}", "ok")
+                return filename
             except Exception:
                 tmp_path.unlink(missing_ok=True)
                 raise
+
+        # 1) Yeni ve güncellenecek modları paralel indir (6 eşzamanlı akış)
+        if downloads:
+            workers = min(PARALLEL_DOWNLOADS, len(downloads))
+            if on_log and workers > 1:
+                on_log(f"{workers} paralel bağlantı ile hızlı indirme başlatılıyor...", "info")
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_download_one, mod) for mod in downloads]
+                for fut in as_completed(futures):
+                    fut.result()
+
+        done_downloads = state["done_downloads"]
 
         # 2) Sunucuda olmayan modları temizle / yedekle
         if plan.to_remove:
@@ -410,6 +472,7 @@ class ModSyncApp:
         self.mods_dir_var = tk.StringVar(value=self.cfg["mods_dir"])
         self.remove_extra_var = tk.BooleanVar(value=self.cfg["remove_extra"])
         self.backup_removed_var = tk.BooleanVar(value=self.cfg["backup_removed"])
+        self.auto_sync_var = tk.BooleanVar(value=self.cfg.get("auto_sync", True))
 
         self.server_badge_var = tk.StringVar(value="Bağlantı bekleniyor")
         self.status_text_var = tk.StringVar(value="Hazır. Modları eşitlemek için aşağıdaki butona tıklayın.")
@@ -422,7 +485,11 @@ class ModSyncApp:
         }
 
         self._build_ui()
-        self._log("ModSync hazır. Sunucu adresini doğrulayıp 'Modları Eşitle' butonuna basabilirsiniz.", "info")
+        if self.auto_sync_var.get() and "--no-auto" not in sys.argv:
+            self._log("Otomatik eşitleme başlatılıyor...", "info")
+            self.root.after(350, self._start_sync)
+        else:
+            self._log("ModSync hazır. Sunucu adresini doğrulayıp 'Modları Eşitle' butonuna basabilirsiniz.", "info")
 
     def _build_ui(self) -> None:
         container = tk.Frame(self.root, bg=COLORS["bg"], padx=20, pady=16)
@@ -557,7 +624,22 @@ class ModSyncApp:
             font=("Segoe UI", 9),
             cursor="hand2",
         )
-        self.backup_chk.pack(side="left")
+        self.backup_chk.pack(side="left", padx=(0, 14))
+
+        self.auto_chk = tk.Checkbutton(
+            row3,
+            text="Açılışta otomatik eşitle",
+            variable=self.auto_sync_var,
+            command=self._persist_settings,
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            selectcolor=COLORS["input_bg"],
+            activebackground=COLORS["card"],
+            activeforeground=COLORS["text"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.auto_chk.pack(side="left")
 
         # --- İstatistik Kutuları ---
         stats_row = tk.Frame(container, bg=COLORS["bg"])
@@ -800,6 +882,7 @@ class ModSyncApp:
             self.browse_btn,
             self.remove_chk,
             self.backup_chk,
+            self.auto_chk,
         ):
             w.configure(state=state)
         self.cancel_btn.configure(state="normal" if busy else "disabled")
@@ -812,6 +895,7 @@ class ModSyncApp:
                 "mods_dir": self.mods_dir_var.get().strip(),
                 "remove_extra": self.remove_extra_var.get(),
                 "backup_removed": self.backup_removed_var.get(),
+                "auto_sync": self.auto_sync_var.get(),
             }
         )
 

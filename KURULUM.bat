@@ -53,7 +53,7 @@ if errorlevel 1 goto MENU
 
 echo.
 echo --- OYUNCU KURULUMU ---
-set "DEF_URL=http://127.0.0.1:8085"
+set "DEF_URL=http://mcgraw-jc.tun.ply.gg"
 set /p "SRV_URL=Sunucu adresi [Bos birak = %DEF_URL%]: "
 if "%SRV_URL%"=="" set "SRV_URL=%DEF_URL%"
 
@@ -160,7 +160,7 @@ if errorlevel 1 goto MENU
 
 echo.
 echo --- ARKADASLAR ICIN TEK DOSYA MODSYNC.EXE URETME ---
-set /p "EXE_URL=Arkadaslarin baglanacagi sunucu adresi (orn: http://1.2.3.4:8085): "
+set /p "EXE_URL=Arkadaslarin baglanacagi sunucu adresi [Bos = http://mcgraw-jc.tun.ply.gg]: "
 if not "%EXE_URL%"=="" (
     python -c "import pathlib, re; p=pathlib.Path(r'%~dp0client\mod_sync_app.py'); s=p.read_text(encoding='utf-8'); s=re.sub(r'DEFAULT_SERVER_URL = \".*?\"', 'DEFAULT_SERVER_URL = \"' + r'%EXE_URL%' + '\"', s, count=1); p.write_text(s, encoding='utf-8')"
 )
